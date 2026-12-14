@@ -1,6 +1,7 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework import status
+from rest_framework import serializers, status
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiTypes
 from .serializers import UserSerializer
 from django.contrib.auth import get_user_model
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -45,6 +46,18 @@ def _unique_username(base):
 class CheckEmailView(APIView):
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="CheckEmailRequest",
+            fields={"email": serializers.EmailField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="CheckEmailResponse",
+                fields={"exists": serializers.BooleanField()},
+            )
+        },
+    )
     def post(self, request):
         email = request.data.get("email", "").strip().lower()
         if not email:
@@ -57,6 +70,18 @@ class CheckEmailView(APIView):
 class SendOTPView(APIView):
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="SendOTPRequest",
+            fields={"email": serializers.EmailField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="SendOTPResponse",
+                fields={"detail": serializers.CharField()},
+            )
+        },
+    )
     def post(self, request):
         email = request.data.get("email", "").strip().lower()
         if not email:
@@ -83,6 +108,21 @@ class SendOTPView(APIView):
 class VerifyOTPView(APIView):
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="VerifyOTPRequest",
+            fields={
+                "email": serializers.EmailField(),
+                "otp": serializers.CharField(max_length=6),
+            },
+        ),
+        responses={
+            200: inline_serializer(
+                name="VerifyOTPResponse",
+                fields={"detail": serializers.CharField()},
+            )
+        },
+    )
     def post(self, request):
         email = request.data.get("email", "").strip().lower()
         otp = request.data.get("otp", "").strip()
@@ -113,6 +153,16 @@ class GoogleAuthView(APIView):
     """
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="GoogleAuthRequest",
+            fields={
+                "id_token": serializers.CharField(required=False),
+                "credential": serializers.CharField(required=False),
+            },
+        ),
+        responses={200: OpenApiTypes.OBJECT},
+    )
     def post(self, request):
         token = request.data.get("id_token") or request.data.get("credential")
         if not token:
@@ -164,6 +214,18 @@ class CompleteProfileView(APIView):
     """Fill in the fields Google can't supply and activate the account fully."""
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="CompleteProfileRequest",
+            fields={
+                "username": serializers.CharField(),
+                "phone": serializers.CharField(),
+                "institute": serializers.CharField(required=False),
+                "role": serializers.ChoiceField(choices=["buyer", "vendor"]),
+            },
+        ),
+        responses={200: UserSerializer},
+    )
     def post(self, request):
         user = request.user
         username = (request.data.get("username") or "").strip()
@@ -204,6 +266,16 @@ class UpdateProfileView(APIView):
     """Update authenticated user's profile (bio, profile picture)."""
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        request=inline_serializer(
+            name="UpdateProfileRequest",
+            fields={
+                "bio": serializers.CharField(required=False),
+                "avatar": serializers.ImageField(required=False),
+            },
+        ),
+        responses={200: UserSerializer},
+    )
     def patch(self, request):
         user = request.user
         
