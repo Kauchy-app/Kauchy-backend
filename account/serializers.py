@@ -26,7 +26,9 @@ class UserCreateSerializer(UserCreateSerializer):
         phone = validate_data.get("phone")
         institute = validate_data.get('institute')
 
-        email = email.strip() if email else None
+        # Emails are case-insensitive: OTP records are stored lowercased by
+        # SendOTPView/VerifyOTPView, so normalize here before looking one up.
+        email = email.strip().lower() if email else None
 
 
         if not email or not role or not username:
@@ -66,7 +68,8 @@ class UserCreateSerializer(UserCreateSerializer):
 
 
     def validate_email(self, value):
-        if User.objects.filter(email=value).exists():
+        value = value.strip().lower() if value else value
+        if User.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError("A user with this email already exists.")
         return value
     
@@ -109,6 +112,10 @@ class UserSerializer(UserSerializer):
 
 class LoginSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
+        # Login is by email, which is case-insensitive.
+        email = attrs.get(self.username_field)
+        if email:
+            attrs[self.username_field] = email.strip().lower()
         data = super().validate(attrs)
         user = User.objects.get(pk=self.user.id)
         serializer= UserSerializer(user)

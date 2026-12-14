@@ -41,6 +41,14 @@ class CustomUserModel(AbstractUser):
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = []
 
+    def save(self, *args, **kwargs):
+        # Email is the login identifier and is case-insensitive. Normalize on
+        # every save so admin/Google/script creation stays consistent with the
+        # lowercased OTP records.
+        if self.email:
+            self.email = self.email.strip().lower()
+        super().save(*args, **kwargs)
+
 
 class OTPVerification(models.Model):
     email = models.EmailField(unique=True)
