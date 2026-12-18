@@ -2,15 +2,32 @@ from django.shortcuts import render
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
+import json
 import uuid
 import requests
 from decimal import Decimal
 from django.conf import settings
+from django.db import transaction
+from django.db.models import F
+from django.utils import timezone
 from paymentapp.models import BuyerWallet, VendorWallet, Transaction
 from paymentapp.serializers import BuyerWalletSerializer, VendorWalletSerializer, TransactionSerializer
-from .models import TopUpMOdel
-from .serializers import TopUpSerializer
-from rest_framework.permissions import IsAuthenticated
+from .models import TopUpMOdel, PayoutAccount, WithdrawalRequest
+from .serializers import (
+    TopUpSerializer,
+    BankAccountSerializer,
+    PayoutAccountSerializer,
+    WithdrawSerializer,
+    WithdrawFinalizeSerializer,
+    WithdrawalRequestSerializer,
+)
+from . import paystack
+from rest_framework import serializers as drf_serializers
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from drf_spectacular.utils import extend_schema, inline_serializer
+
+
+MIN_WITHDRAWAL_AMOUNT = Decimal("100.00")
 
 
 class TopUpWAlletView(APIView):
@@ -221,3 +238,554 @@ class WalletHistoryView(APIView):
         history.sort(key=lambda x: x.get('date') or '', reverse=True)
         
         return Response(history)
+
+
+def _get_vendor_wallet(user):
+    return VendorWallet.objects.filter(vendor=user).first()
+
+
+def _mark_completed(withdrawal):
+    with transaction.atomic():
+        w = WithdrawalRequest.objects.select_for_update().get(pk=withdrawal.pk)
+        if w.status == "FAILED":
+            return w
+        if w.status != "COMPLETED":
+            w.status = "COMPLETED"
+            w.completed_at = timezone.now()
+            w.failure_reason = ""
+            w.save()
+        return w
+
+
+def _fail_and_refund(withdrawal, reason, allow_completed=False):
+    reason = (reason or "Withdrawal failed.").strip() or "Withdrawal failed."
+    with transaction.atomic():
+        w = WithdrawalRequest.objects.select_for_update().get(pk=withdrawal.pk)
+        if w.status == "FAILED":
+            return w
+        if w.status == "COMPLETED" and not allow_completed:
+            return w
+        VendorWallet.objects.filter(pk=w.vendor_id).update(
+            balance=F("balance") + w.amount
+        )
+        w.status = "FAILED"
+        w.failure_reason = reason[:1000]
+        w.save()
+        return w
+
+
+def _apply_transfer_result(withdrawal, data):
+    data = data or {}
+    transfer_code = data.get("transfer_code") or ""
+    if transfer_code and withdrawal.transfer_code != transfer_code:
+        WithdrawalRequest.objects.filter(pk=withdrawal.pk).update(
+            transfer_code=transfer_code
+        )
+        withdrawal.transfer_code = transfer_code
+
+    transfer_status = (data.get("status") or "").lower()
+    if transfer_status == "success":
+        w = _mark_completed(withdrawal)
+        return Response(
+            {
+                "message": "Withdrawal completed successfully.",
+                "reference": w.reference,
+                "status": w.status,
+                "amount": str(w.amount),
+                "transfer_code": w.transfer_code,
+                "completed_at": w.completed_at,
+            },
+            status=status.HTTP_200_OK,
+        )
+    if transfer_status in ("failed", "abandoned", "reversed"):
+        reason = (
+            data.get("reason")
+            or data.get("gateway_response")
+            or f"Transfer {transfer_status}."
+        )
+        w = _fail_and_refund(
+            withdrawal,
+            reason,
+            allow_completed=(transfer_status == "reversed"),
+        )
+        return Response(
+            {
+                "error": f"Withdrawal failed: {w.failure_reason}",
+                "reference": w.reference,
+                "status": w.status,
+                "amount": str(w.amount),
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if transfer_status == "otp":
+        return Response(
+            {
+                "message": (
+                    "Transfer requires OTP verification. Call "
+                    "/wallet/withdraw/finalize/ with reference and otp."
+                ),
+                "requires_otp": True,
+                "reference": withdrawal.reference,
+                "status": withdrawal.status,
+                "transfer_code": withdrawal.transfer_code,
+                "amount": str(withdrawal.amount),
+            },
+            status=status.HTTP_200_OK,
+        )
+    return Response(
+        {
+            "message": "Withdrawal is processing.",
+            "requires_otp": False,
+            "reference": withdrawal.reference,
+            "status": withdrawal.status,
+            "transfer_code": withdrawal.transfer_code,
+            "amount": str(withdrawal.amount),
+        },
+        status=status.HTTP_202_ACCEPTED,
+    )
+
+
+class BankListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        responses={
+            200: inline_serializer(
+                name="BankListResponse",
+                fields={
+                    "banks": drf_serializers.ListField(
+                        child=inline_serializer(
+                            name="BankItem",
+                            fields={
+                                "name": drf_serializers.CharField(),
+                                "code": drf_serializers.CharField(),
+                            },
+                        )
+                    )
+                },
+            )
+        }
+    )
+    def get(self, request):
+        try:
+            banks = paystack.list_banks()
+        except paystack.PaystackError as exc:
+            return Response(
+                {"error": exc.message},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        data = [
+            {"name": bank.get("name", ""), "code": str(bank.get("code", ""))}
+            for bank in banks
+            if bank.get("code")
+        ]
+        return Response({"banks": data}, status=status.HTTP_200_OK)
+
+
+class PayoutAccountView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: PayoutAccountSerializer})
+    def get(self, request):
+        wallet = _get_vendor_wallet(request.user)
+        if not wallet:
+            return Response(
+                {"error": "Wallet not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        account = PayoutAccount.objects.filter(vendor=wallet).first()
+        if not account:
+            return Response(
+                {"error": "No payout account saved."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(PayoutAccountSerializer(account).data)
+
+    @extend_schema(
+        request=BankAccountSerializer,
+        responses={200: PayoutAccountSerializer, 201: PayoutAccountSerializer},
+    )
+    def post(self, request):
+        user = request.user
+        if getattr(user, "role", None) != "vendor":
+            return Response(
+                {"error": "Only vendors can add a payout account."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        wallet = _get_vendor_wallet(user)
+        if not wallet:
+            return Response(
+                {"error": "Wallet not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        serializer = BankAccountSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        bank_code = str(serializer.validated_data["bank_code"]).strip()
+        account_number = str(serializer.validated_data["account_number"]).strip()
+        bank_name = (serializer.validated_data.get("bank_name") or "").strip()
+
+        try:
+            resolved = paystack.resolve_account(account_number, bank_code)
+        except paystack.PaystackError as exc:
+            return Response(
+                {"error": exc.message},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        account_name = resolved.get("account_name")
+        if not account_name:
+            return Response(
+                {"error": "Could not resolve the bank account name."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        existing = PayoutAccount.objects.filter(vendor=wallet).first()
+        if (
+            existing
+            and existing.bank_code == bank_code
+            and existing.account_number == account_number
+            and existing.recipient_code
+        ):
+            existing.account_name = account_name
+            if bank_name:
+                existing.bank_name = bank_name
+            existing.save()
+            return Response(
+                PayoutAccountSerializer(existing).data,
+                status=status.HTTP_200_OK,
+            )
+
+        if not bank_name:
+            try:
+                banks = paystack.list_banks()
+                for bank in banks:
+                    if str(bank.get("code", "")) == bank_code:
+                        bank_name = bank.get("name", "")
+                        break
+            except paystack.PaystackError:
+                bank_name = ""
+
+        try:
+            recipient = paystack.create_transfer_recipient(
+                account_name, account_number, bank_code
+            )
+        except paystack.PaystackError as exc:
+            return Response(
+                {"error": exc.message},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        recipient_code = recipient.get("recipient_code")
+        if not recipient_code:
+            return Response(
+                {"error": "Could not create a Paystack transfer recipient."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if existing:
+            existing.bank_code = bank_code
+            existing.bank_name = bank_name
+            existing.account_number = account_number
+            existing.account_name = account_name
+            existing.recipient_code = recipient_code
+            existing.save()
+            account = existing
+            response_status = status.HTTP_200_OK
+        else:
+            account = PayoutAccount.objects.create(
+                vendor=wallet,
+                bank_code=bank_code,
+                bank_name=bank_name,
+                account_number=account_number,
+                account_name=account_name,
+                recipient_code=recipient_code,
+            )
+            response_status = status.HTTP_201_CREATED
+
+        return Response(
+            PayoutAccountSerializer(account).data,
+            status=response_status,
+        )
+
+
+class WithdrawView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        request=WithdrawSerializer,
+        responses={
+            200: inline_serializer(
+                name="WithdrawResult",
+                fields={
+                    "message": drf_serializers.CharField(),
+                    "reference": drf_serializers.CharField(),
+                    "status": drf_serializers.CharField(),
+                    "amount": drf_serializers.CharField(),
+                    "requires_otp": drf_serializers.BooleanField(required=False),
+                    "transfer_code": drf_serializers.CharField(required=False),
+                    "completed_at": drf_serializers.DateTimeField(required=False),
+                },
+            )
+        },
+    )
+    def post(self, request):
+        user = request.user
+        if getattr(user, "role", None) != "vendor":
+            return Response(
+                {"error": "Only vendors can withdraw."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        wallet = _get_vendor_wallet(user)
+        if not wallet:
+            return Response(
+                {"error": "Wallet not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        payout = PayoutAccount.objects.filter(vendor=wallet).first()
+        if not payout:
+            return Response(
+                {"error": "Add and verify a payout bank account first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = WithdrawSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        amount = serializer.validated_data["amount"].quantize(Decimal("0.01"))
+        if amount < MIN_WITHDRAWAL_AMOUNT:
+            return Response(
+                {
+                    "error": (
+                        f"Minimum withdrawal amount is NGN "
+                        f"{MIN_WITHDRAWAL_AMOUNT:.2f}."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reference = f"WDR-{uuid.uuid4().hex[:20]}".upper()
+        with transaction.atomic():
+            locked_wallet = VendorWallet.objects.select_for_update().get(pk=wallet.pk)
+            if locked_wallet.balance < amount:
+                return Response(
+                    {"error": "Insufficient wallet balance."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            locked_wallet.balance = locked_wallet.balance - amount
+            locked_wallet.save(update_fields=["balance"])
+            withdrawal = WithdrawalRequest.objects.create(
+                vendor=locked_wallet,
+                amount=amount,
+                reference=reference,
+                status="PROCESSING",
+                bank_code=payout.bank_code,
+                bank_name=payout.bank_name,
+                account_number=payout.account_number,
+                account_name=payout.account_name,
+                recipient_code=payout.recipient_code,
+            )
+
+        try:
+            data = paystack.initiate_transfer(
+                amount_kobo=int(amount * 100),
+                recipient_code=payout.recipient_code,
+                reference=reference,
+            )
+        except paystack.PaystackError as exc:
+            w = _fail_and_refund(withdrawal, exc.message)
+            return Response(
+                {
+                    "error": exc.message,
+                    "reference": w.reference,
+                    "status": w.status,
+                    "amount": str(w.amount),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return _apply_transfer_result(withdrawal, data)
+
+
+class FinalizeWithdrawView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        request=WithdrawFinalizeSerializer,
+        responses={200: WithdrawalRequestSerializer},
+    )
+    def post(self, request):
+        wallet = _get_vendor_wallet(request.user)
+        if not wallet:
+            return Response(
+                {"error": "Wallet not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        serializer = WithdrawFinalizeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reference = serializer.validated_data["reference"]
+        otp = serializer.validated_data["otp"]
+        withdrawal = WithdrawalRequest.objects.filter(
+            reference=reference, vendor=wallet
+        ).first()
+        if not withdrawal:
+            return Response(
+                {"error": "Withdrawal request not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if withdrawal.status in ("COMPLETED", "FAILED"):
+            return Response(WithdrawalRequestSerializer(withdrawal).data)
+        if not withdrawal.transfer_code:
+            return Response(
+                {"error": "No pending transfer to finalize."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            data = paystack.finalize_transfer(withdrawal.transfer_code, otp)
+        except paystack.PaystackError as exc:
+            return Response(
+                {"error": exc.message},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if (data.get("status") or "").lower() != "success":
+            try:
+                verify_data = paystack.verify_transfer(withdrawal.reference)
+                if verify_data.get("status"):
+                    data = verify_data
+            except paystack.PaystackError:
+                pass
+
+        return _apply_transfer_result(withdrawal, data)
+
+
+class VerifyWithdrawView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: WithdrawalRequestSerializer})
+    def get(self, request, reference):
+        wallet = _get_vendor_wallet(request.user)
+        if not wallet:
+            return Response(
+                {"error": "Wallet not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        withdrawal = WithdrawalRequest.objects.filter(
+            reference=reference, vendor=wallet
+        ).first()
+        if not withdrawal:
+            return Response(
+                {"error": "Withdrawal request not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if withdrawal.status in ("COMPLETED", "FAILED"):
+            return Response(WithdrawalRequestSerializer(withdrawal).data)
+
+        try:
+            data = paystack.verify_transfer(reference)
+        except paystack.PaystackError as exc:
+            status_code = str(
+                exc.payload.get("_status_code")
+                or exc.payload.get("status_code")
+                or ""
+            )
+            if status_code == "404" or "not found" in exc.message.lower():
+                w = _fail_and_refund(withdrawal, exc.message)
+                return Response(WithdrawalRequestSerializer(w).data)
+            return Response(
+                {"error": exc.message},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        transfer_status = (data.get("status") or "").lower()
+        if transfer_status == "success":
+            w = _mark_completed(withdrawal)
+            return Response(WithdrawalRequestSerializer(w).data)
+        if transfer_status in ("failed", "abandoned", "reversed"):
+            reason = (
+                data.get("reason")
+                or data.get("gateway_response")
+                or f"Transfer {transfer_status}."
+            )
+            w = _fail_and_refund(withdrawal, reason, allow_completed=True)
+            return Response(WithdrawalRequestSerializer(w).data)
+        if transfer_status == "otp" and data.get("transfer_code"):
+            WithdrawalRequest.objects.filter(pk=withdrawal.pk).update(
+                transfer_code=data["transfer_code"]
+            )
+            withdrawal.refresh_from_db()
+
+        return Response(WithdrawalRequestSerializer(withdrawal).data)
+
+
+class WithdrawalListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: WithdrawalRequestSerializer(many=True)})
+    def get(self, request):
+        wallet = _get_vendor_wallet(request.user)
+        if not wallet:
+            return Response([])
+        withdrawals = WithdrawalRequest.objects.filter(vendor=wallet).order_by(
+            "-created_at"
+        )
+        return Response(WithdrawalRequestSerializer(withdrawals, many=True).data)
+
+
+class PaystackWebhookView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=None,
+        responses={
+            200: inline_serializer(
+                name="PaystackWebhookResponse",
+                fields={"status": drf_serializers.CharField()},
+            )
+        },
+    )
+    def post(self, request):
+        raw_body = request.body
+        signature = (
+            request.headers.get("x-paystack-signature")
+            or request.META.get("HTTP_X_PAYSTACK_SIGNATURE")
+            or ""
+        )
+        if not paystack.verify_webhook_signature(raw_body, signature):
+            return Response(
+                {"error": "Invalid signature."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        try:
+            event = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return Response(
+                {"error": "Invalid payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(event, dict):
+            return Response(
+                {"error": "Invalid payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        event_type = event.get("event")
+        data = event.get("data") or {}
+        reference = data.get("reference")
+        if not reference:
+            return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+        withdrawal = WithdrawalRequest.objects.filter(reference=reference).first()
+        if not withdrawal:
+            return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+
+        if event_type == "transfer.success":
+            _mark_completed(withdrawal)
+        elif event_type in ("transfer.failed", "transfer.reversed"):
+            reason = (
+                data.get("reason")
+                or data.get("gateway_response")
+                or f"Transfer {event_type.split('.')[-1]}."
+            )
+            _fail_and_refund(
+                withdrawal,
+                reason,
+                allow_completed=(event_type == "transfer.reversed"),
+            )
+        return Response({"status": "ok"}, status=status.HTTP_200_OK)
