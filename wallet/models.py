@@ -85,10 +85,21 @@ class WithdrawalRequest(models.Model):
     account_name = models.CharField(max_length=150)
     recipient_code = models.CharField(max_length=100, blank=True, default="")
     transfer_code = models.CharField(max_length=100, blank=True, default="")
+    idempotency_key = models.CharField(max_length=100, null=True, blank=True)
+    otp_required = models.BooleanField(default=False)
     failure_reason = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["vendor", "idempotency_key"],
+                condition=models.Q(idempotency_key__isnull=False),
+                name="unique_vendor_withdrawal_idempotency_key",
+            )
+        ]
 
     def __str__(self):
         return f"{self.reference} - NGN {self.amount} ({self.status})"

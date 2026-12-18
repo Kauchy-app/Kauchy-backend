@@ -5,9 +5,10 @@ from rest_framework import status
 import json
 import uuid
 import requests
+from datetime import timedelta
 from decimal import Decimal
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 from paymentapp.models import BuyerWallet, VendorWallet, Transaction
@@ -24,10 +25,11 @@ from .serializers import (
 from . import paystack
 from rest_framework import serializers as drf_serializers
 from rest_framework.permissions import IsAuthenticated, AllowAny
-from drf_spectacular.utils import extend_schema, inline_serializer
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiParameter
 
 
 MIN_WITHDRAWAL_AMOUNT = Decimal("100.00")
+DUPLICATE_WITHDRAWAL_WINDOW_SECONDS = 10
 
 
 class TopUpWAlletView(APIView):
@@ -252,6 +254,7 @@ def _mark_completed(withdrawal):
         if w.status != "COMPLETED":
             w.status = "COMPLETED"
             w.completed_at = timezone.now()
+            w.otp_required = False
             w.failure_reason = ""
             w.save()
         return w
@@ -269,9 +272,61 @@ def _fail_and_refund(withdrawal, reason, allow_completed=False):
             balance=F("balance") + w.amount
         )
         w.status = "FAILED"
+        w.otp_required = False
         w.failure_reason = reason[:1000]
         w.save()
         return w
+
+
+def _existing_withdrawal_response(withdrawal):
+    if withdrawal.status == "COMPLETED":
+        return Response(
+            {
+                "message": "Withdrawal completed successfully.",
+                "reference": withdrawal.reference,
+                "status": withdrawal.status,
+                "amount": str(withdrawal.amount),
+                "transfer_code": withdrawal.transfer_code,
+                "completed_at": withdrawal.completed_at,
+            },
+            status=status.HTTP_200_OK,
+        )
+    if withdrawal.status == "FAILED":
+        return Response(
+            {
+                "error": f"Withdrawal failed: {withdrawal.failure_reason}",
+                "reference": withdrawal.reference,
+                "status": withdrawal.status,
+                "amount": str(withdrawal.amount),
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if withdrawal.otp_required:
+        return Response(
+            {
+                "message": (
+                    "Transfer requires OTP verification. Call "
+                    "/wallet/withdraw/finalize/ with reference and otp."
+                ),
+                "requires_otp": True,
+                "reference": withdrawal.reference,
+                "status": withdrawal.status,
+                "transfer_code": withdrawal.transfer_code,
+                "amount": str(withdrawal.amount),
+            },
+            status=status.HTTP_200_OK,
+        )
+    return Response(
+        {
+            "message": "Withdrawal is processing.",
+            "requires_otp": False,
+            "reference": withdrawal.reference,
+            "status": withdrawal.status,
+            "transfer_code": withdrawal.transfer_code,
+            "amount": str(withdrawal.amount),
+        },
+        status=status.HTTP_202_ACCEPTED,
+    )
 
 
 def _apply_transfer_result(withdrawal, data):
@@ -318,6 +373,8 @@ def _apply_transfer_result(withdrawal, data):
             status=status.HTTP_400_BAD_REQUEST,
         )
     if transfer_status == "otp":
+        WithdrawalRequest.objects.filter(pk=withdrawal.pk).update(otp_required=True)
+        withdrawal.otp_required = True
         return Response(
             {
                 "message": (
@@ -510,6 +567,19 @@ class WithdrawView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="Idempotency-Key",
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=False,
+                description=(
+                    "Optional unique key for this withdrawal attempt. Replaying "
+                    "the same key returns the existing withdrawal without "
+                    "debiting the wallet again."
+                ),
+            )
+        ],
         request=WithdrawSerializer,
         responses={
             200: inline_serializer(
@@ -548,6 +618,18 @@ class WithdrawView(APIView):
         serializer = WithdrawSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         amount = serializer.validated_data["amount"].quantize(Decimal("0.01"))
+        raw_key = (
+            request.headers.get("Idempotency-Key")
+            or serializer.validated_data.get("idempotency_key")
+            or ""
+        )
+        idempotency_key = str(raw_key).strip()
+        if len(idempotency_key) > 100:
+            return Response(
+                {"error": "Idempotency-Key must be at most 100 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        idempotency_key = idempotency_key or None
         if amount < MIN_WITHDRAWAL_AMOUNT:
             return Response(
                 {
@@ -560,25 +642,76 @@ class WithdrawView(APIView):
             )
 
         reference = f"WDR-{uuid.uuid4().hex[:20]}".upper()
-        with transaction.atomic():
-            locked_wallet = VendorWallet.objects.select_for_update().get(pk=wallet.pk)
-            if locked_wallet.balance < amount:
-                return Response(
-                    {"error": "Insufficient wallet balance."},
-                    status=status.HTTP_400_BAD_REQUEST,
+        try:
+            with transaction.atomic():
+                locked_wallet = VendorWallet.objects.select_for_update().get(
+                    pk=wallet.pk
                 )
-            locked_wallet.balance = locked_wallet.balance - amount
-            locked_wallet.save(update_fields=["balance"])
-            withdrawal = WithdrawalRequest.objects.create(
-                vendor=locked_wallet,
-                amount=amount,
-                reference=reference,
-                status="PROCESSING",
-                bank_code=payout.bank_code,
-                bank_name=payout.bank_name,
-                account_number=payout.account_number,
-                account_name=payout.account_name,
-                recipient_code=payout.recipient_code,
+                if idempotency_key:
+                    existing = WithdrawalRequest.objects.filter(
+                        vendor=locked_wallet,
+                        idempotency_key=idempotency_key,
+                    ).first()
+                    if existing:
+                        return _existing_withdrawal_response(existing)
+                else:
+                    cutoff = timezone.now() - timedelta(
+                        seconds=DUPLICATE_WITHDRAWAL_WINDOW_SECONDS
+                    )
+                    recent = (
+                        WithdrawalRequest.objects.filter(
+                            vendor=locked_wallet,
+                            amount=amount,
+                            recipient_code=payout.recipient_code,
+                            status__in=["PENDING", "PROCESSING", "COMPLETED"],
+                            created_at__gte=cutoff,
+                        )
+                        .order_by("-created_at")
+                        .first()
+                    )
+                    if recent:
+                        return Response(
+                            {
+                                "error": (
+                                    "A matching withdrawal was submitted moments ago. "
+                                    "To intentionally submit another identical "
+                                    "withdrawal, retry with a new Idempotency-Key "
+                                    "header."
+                                ),
+                                "reference": recent.reference,
+                                "status": recent.status,
+                                "amount": str(recent.amount),
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                if locked_wallet.balance < amount:
+                    return Response(
+                        {"error": "Insufficient wallet balance."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                locked_wallet.balance = locked_wallet.balance - amount
+                locked_wallet.save(update_fields=["balance"])
+                withdrawal = WithdrawalRequest.objects.create(
+                    vendor=locked_wallet,
+                    amount=amount,
+                    reference=reference,
+                    status="PROCESSING",
+                    bank_code=payout.bank_code,
+                    bank_name=payout.bank_name,
+                    account_number=payout.account_number,
+                    account_name=payout.account_name,
+                    recipient_code=payout.recipient_code,
+                    idempotency_key=idempotency_key,
+                )
+        except IntegrityError:
+            existing = WithdrawalRequest.objects.filter(
+                vendor=wallet, idempotency_key=idempotency_key
+            ).first()
+            if existing:
+                return _existing_withdrawal_response(existing)
+            return Response(
+                {"error": "Duplicate withdrawal request. Please try again."},
+                status=status.HTTP_409_CONFLICT,
             )
 
         try:
@@ -705,10 +838,11 @@ class VerifyWithdrawView(APIView):
             )
             w = _fail_and_refund(withdrawal, reason, allow_completed=True)
             return Response(WithdrawalRequestSerializer(w).data)
-        if transfer_status == "otp" and data.get("transfer_code"):
-            WithdrawalRequest.objects.filter(pk=withdrawal.pk).update(
-                transfer_code=data["transfer_code"]
-            )
+        if transfer_status == "otp":
+            updates = {"otp_required": True}
+            if data.get("transfer_code"):
+                updates["transfer_code"] = data["transfer_code"]
+            WithdrawalRequest.objects.filter(pk=withdrawal.pk).update(**updates)
             withdrawal.refresh_from_db()
 
         return Response(WithdrawalRequestSerializer(withdrawal).data)

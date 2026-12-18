@@ -50,6 +50,9 @@ class PayoutAccountSerializer(serializers.ModelSerializer):
 
 class WithdrawSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+    idempotency_key = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, default=""
+    )
 
 
 class WithdrawFinalizeSerializer(serializers.Serializer):
@@ -71,6 +74,8 @@ class WithdrawalRequestSerializer(serializers.ModelSerializer):
             "account_name",
             "recipient_code",
             "transfer_code",
+            "idempotency_key",
+            "otp_required",
             "failure_reason",
             "created_at",
             "updated_at",
