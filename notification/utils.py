@@ -2,6 +2,7 @@ from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 from .models import Notification
 from .serializers import NotificationSerializer
+from push_notification.utils import send_push_to_user
 
 def send_notification_to_user(user,title,message,notification_type,link=""):
     
@@ -26,6 +27,7 @@ def send_notification_to_user(user,title,message,notification_type,link=""):
             'notification': serializer.data
         }
     )
+    send_push_to_user(user, title, message, link, notification_type, notification.id)
     return notification
 
 def send_bulk_notifications(users,title,message,notification_type,link=""):
@@ -53,7 +55,8 @@ def send_bulk_notifications(users,title,message,notification_type,link=""):
                 'notification': serializer.data
             }
         )
-    
+        send_push_to_user(user, title, message, link, notification_type, notification.id)
+
     return notifications
 
 

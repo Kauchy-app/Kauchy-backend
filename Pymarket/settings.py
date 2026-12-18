@@ -65,7 +65,8 @@ INSTALLED_APPS = [
     'notification',
     'waitlist',
     'dispute',
-    'kauch'
+    'kauch',
+    'push_notification',
 ]
 
 MIDDLEWARE = [
@@ -247,3 +248,9 @@ STORAGES = {
         "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
     },
 }
+
+
+# Web push (browser notifications). Generate with: python manage.py generate_vapid_keys
+VAPID_PUBLIC_KEY = os.environ.get("VAPID_PUBLIC_KEY", "")
+VAPID_PRIVATE_KEY = os.environ.get("VAPID_PRIVATE_KEY", "")
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "https://www.kauchy.com")
