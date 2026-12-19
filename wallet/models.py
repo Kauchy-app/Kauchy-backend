@@ -7,7 +7,8 @@ User = get_user_model()
 
 PAYMENT_STATUS = [
     ("PENDING","pending"),
-    ("COMPLETED","completed")
+    ("COMPLETED","completed"),
+    ("FAILED","failed"),
 ]
 
 ESCROW_STATUS = [

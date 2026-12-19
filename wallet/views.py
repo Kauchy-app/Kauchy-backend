@@ -33,6 +33,8 @@ DUPLICATE_WITHDRAWAL_WINDOW_SECONDS = 10
 
 
 class TopUpWAlletView(APIView):
+    permission_classes = [IsAuthenticated]
+
     def post(self,request):
         user = request.user
         amount = request.data.get("amount")
@@ -112,79 +114,159 @@ class TopUpWAlletView(APIView):
         return Response({"error":"Failed to initialize top-up","detail": res_data},status=status.HTTP_400_BAD_REQUEST)
     
 
+def _topup_wallet(topup):
+    if topup.buyer_id:
+        return BuyerWallet.objects.filter(pk=topup.buyer_id).first()
+    if topup.vendor_id:
+        return VendorWallet.objects.filter(pk=topup.vendor_id).first()
+    return None
+
+
+def _topup_amount_matches(topup, data):
+    try:
+        paid_kobo = int(data.get("amount"))
+    except (TypeError, ValueError):
+        return False
+    expected_kobo = int(
+        (Decimal(topup.amount) * Decimal("100")).to_integral_value()
+    )
+    return paid_kobo == expected_kobo
+
+
+def _complete_topup(topup):
+    """Credit the wallet for a successful top-up exactly once."""
+    with transaction.atomic():
+        locked = TopUpMOdel.objects.select_for_update().get(pk=topup.pk)
+        if locked.status == "COMPLETED":
+            wallet = _topup_wallet(locked)
+            return locked, (wallet.balance if wallet else Decimal("0.00")), False
+
+        if locked.buyer_id:
+            wallet_model = BuyerWallet
+            wallet_id = locked.buyer_id
+        elif locked.vendor_id:
+            wallet_model = VendorWallet
+            wallet_id = locked.vendor_id
+        else:
+            raise ValueError("Top-up has no wallet attached.")
+
+        wallet_model.objects.filter(pk=wallet_id).update(
+            balance=F("balance") + locked.amount
+        )
+        locked.status = "COMPLETED"
+        locked.save(update_fields=["status"])
+        wallet = wallet_model.objects.get(pk=wallet_id)
+        return locked, wallet.balance, True
+
+
+def _mark_topup_failed(topup):
+    with transaction.atomic():
+        locked = TopUpMOdel.objects.select_for_update().get(pk=topup.pk)
+        if locked.status == "PENDING":
+            locked.status = "FAILED"
+            locked.save(update_fields=["status"])
+        return locked
+
+
 class VerifyTopupView(APIView):
-    def get(self,request,reference):
-        headers = {
-            "Authorization":f"Bearer {settings.PAYSTACK_SECRET_KEY}",
-            "Content-Type":"application/json"
-        }
+    permission_classes = [IsAuthenticated]
 
-        res = requests.get(
-            f"https://api.paystack.co/transaction/verify/{reference}",
-            headers=headers
-            
+    def get(self, request, reference):
+        user = request.user
+        topup = TopUpMOdel.objects.filter(reference=reference).first()
+        if not topup:
+            return Response(
+                {"error": "Top-up transaction not found."},
+                status=status.HTTP_404_NOT_FOUND,
             )
-        res_data = res.json()
 
-        if res_data.get('status') or (res_data.get("data") and res_data["data"].get("status") == "success"):
+        owner = None
+        if topup.buyer_id:
+            owner = topup.buyer.user
+        elif topup.vendor_id:
+            owner = topup.vendor.vendor
+        if owner != user:
+            return Response(
+                {"error": "You are not authorized to verify this transaction."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
-            user = request.user
-            try:
-                if request.user.role == 'vendor':
-                    wallet = VendorWallet.objects.get(vendor=user)
-                else:
-                    wallet = BuyerWallet.objects.get(user=user)
-            except (BuyerWallet.DoesNotExist, VendorWallet.DoesNotExist):
-                return Response({"error": "Wallet not found."}, status=status.HTTP_404_NOT_FOUND)
-            
-            transaction_owner=None
-            
+        if topup.status == "COMPLETED":
+            wallet = _topup_wallet(topup)
+            return Response(
+                {
+                    "message": "Top-up already processed.",
+                    "wallet_balance": float(wallet.balance) if wallet else None,
+                },
+                status=status.HTTP_200_OK,
+            )
 
-            # Try to find the transaction regardless of status so we can be idempotent.
-            transaction = TopUpMOdel.objects.filter(reference=reference).first()
-            if not transaction:
-                return Response({"error": "Top-up transaction not found."}, status=status.HTTP_404_NOT_FOUND)
-            if transaction.buyer:
-                transaction_owner=transaction.buyer.user
-            elif transaction.vendor:
-                transaction_owner=transaction.vendor.vendor
+        headers = {
+            "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
+            "Content-Type": "application/json",
+        }
+        try:
+            res = requests.get(
+                f"https://api.paystack.co/transaction/verify/{reference}",
+                headers=headers,
+                timeout=30,
+            )
+            res_data = res.json()
+        except (requests.RequestException, ValueError):
+            return Response(
+                {"error": "Could not reach the payment provider. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
-            if transaction_owner != user:
-                return Response({"error": "You are not authorized to verify this transaction."}, status=status.HTTP_403_FORBIDDEN)
-            
+        if not res_data.get("status"):
+            return Response(
+                {"error": "Failed to verify top-up."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-            
-            # If the transaction was already processed, return success with current balance
-            if transaction.status == "COMPLETED":
-                try:
-                    wallet_balance = float(Decimal(wallet.balance))
-                except Exception:
-                    wallet_balance = None
-                return Response({"message": "Top-up already processed.", "wallet_balance": wallet_balance, "data": res_data}, status=status.HTTP_200_OK)
+        data = res_data.get("data") or {}
+        payment_status = (data.get("status") or "").lower()
 
-            # At this point the transaction exists and is not completed -> process it
-            metadata = res_data.get("data", {})
-            amount_kobo = metadata.get("amount", transaction.amount or 0)
-            amount_naira= Decimal(amount_kobo)/Decimal(100)
+        if payment_status != "success":
+            if payment_status in ("failed", "abandoned", "reversed", "cancelled"):
+                _mark_topup_failed(topup)
+            return Response(
+                {
+                    "error": "Payment was not successful.",
+                    "payment_status": payment_status or "unknown",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
+        if data.get("reference") and data["reference"] != reference:
+            return Response(
+                {"error": "Payment reference mismatch."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _topup_amount_matches(topup, data):
+            return Response(
+                {"error": "Payment amount does not match the top-up amount."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if data.get("currency") and str(data["currency"]).upper() != "NGN":
+            return Response(
+                {"error": "Unsupported payment currency."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-            wallet.balance += amount_naira
-            transaction.status = "COMPLETED"
-
-            wallet.save()
-            transaction.save()
-
-            # Return the updated wallet balance in major units (Naira)
-            try:
-                wallet_balance = float(Decimal(wallet.balance))
-            except Exception:
-                wallet_balance = None
-
-            return Response({
+        topup, wallet_balance, credited = _complete_topup(topup)
+        return Response(
+            {
+                "message": (
+                    "Top-up completed."
+                    if credited
+                    else "Top-up already processed."
+                ),
+                "wallet_balance": float(wallet_balance),
                 "data": res_data,
-                "wallet_balance": wallet_balance
-            }, status=status.HTTP_200_OK)
-        return Response({"error":"Failed to verifiy TOPUP"},status=status.HTTP_400_BAD_REQUEST)
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class GetWalletBalanceView(APIView):
@@ -905,6 +987,32 @@ class PaystackWebhookView(APIView):
         reference = data.get("reference")
         if not reference:
             return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+
+        if event_type == "charge.success":
+            topup = TopUpMOdel.objects.filter(reference=reference).first()
+            if not topup:
+                return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+            if data.get("status") and str(data["status"]).lower() != "success":
+                return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+            if data.get("currency") and str(data["currency"]).upper() != "NGN":
+                return Response(
+                    {"status": "ignored", "reason": "unsupported currency"},
+                    status=status.HTTP_200_OK,
+                )
+            if not _topup_amount_matches(topup, data):
+                return Response(
+                    {"status": "ignored", "reason": "amount mismatch"},
+                    status=status.HTTP_200_OK,
+                )
+            _complete_topup(topup)
+            return Response({"status": "ok"}, status=status.HTTP_200_OK)
+
+        if event_type in ("charge.failed", "charge.abandoned"):
+            topup = TopUpMOdel.objects.filter(reference=reference).first()
+            if topup:
+                _mark_topup_failed(topup)
+            return Response({"status": "ok"}, status=status.HTTP_200_OK)
+
         withdrawal = WithdrawalRequest.objects.filter(reference=reference).first()
         if not withdrawal:
             return Response({"status": "ignored"}, status=status.HTTP_200_OK)
