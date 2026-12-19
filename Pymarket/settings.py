@@ -234,11 +234,40 @@ SIMPLE_JWT = {
 }
 
 
+from urllib.parse import unquote, urlparse
+
+_cloudinary_url = os.environ.get("CLOUDINARY_URL")
+_cloud_name = None
+_cloudinary_api_key = None
+_cloudinary_api_secret = None
+if _cloudinary_url:
+    _parsed_cloudinary = urlparse(_cloudinary_url)
+    if _parsed_cloudinary.scheme == "cloudinary":
+        _cloud_name = _parsed_cloudinary.hostname
+        _cloudinary_api_key = unquote(_parsed_cloudinary.username or "")
+        _cloudinary_api_secret = unquote(_parsed_cloudinary.password or "")
+
 CLOUDINARY_STORAGE = {
-    "CLOUD_NAME": os.environ.get("CLOUDINARY_CLOUD_NAME"),
-    "API_KEY": os.environ.get("CLOUDINARY_API_KEY"),
-    "API_SECRET": os.environ.get("CLOUDINARY_API_SECRET"),
+    "CLOUD_NAME": _cloud_name or os.environ.get("CLOUDINARY_CLOUD_NAME"),
+    "API_KEY": _cloudinary_api_key or os.environ.get("CLOUDINARY_API_KEY"),
+    "API_SECRET": _cloudinary_api_secret or os.environ.get("CLOUDINARY_API_SECRET"),
 }
+
+# Configure the Cloudinary SDK immediately so direct uploader calls in
+# kauch.utils work before cloudinary_storage lazily configures itself.
+if (
+    CLOUDINARY_STORAGE["CLOUD_NAME"]
+    and CLOUDINARY_STORAGE["API_KEY"]
+    and CLOUDINARY_STORAGE["API_SECRET"]
+):
+    import cloudinary
+
+    cloudinary.config(
+        cloud_name=CLOUDINARY_STORAGE["CLOUD_NAME"],
+        api_key=CLOUDINARY_STORAGE["API_KEY"],
+        api_secret=CLOUDINARY_STORAGE["API_SECRET"],
+        secure=True,
+    )
 
 STORAGES = {
     "default": {
