@@ -18,10 +18,25 @@ class ProductSerializer(serializers.ModelSerializer):
     institute = serializers.CharField(source="vendor_id.institute", read_only=True)
     pfp = serializers.URLField(source="vendor_id.profile_url", read_only=True)
     has_liked = serializers.SerializerMethodField()
+    current_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    on_sale = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = Product
         fields = "__all__"
+
+    def validate_sale_price(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError("Sale price must be more than 0.")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        price = attrs.get('price', getattr(self.instance, 'price', None))
+        sale_price = attrs.get('sale_price', getattr(self.instance, 'sale_price', None))
+        if sale_price is not None and price is not None and sale_price >= price:
+            raise serializers.ValidationError({"sale_price": "Sale price must be lower than the normal price."})
+        return attrs
 
     def get_has_liked(self, obj):
         request = self.context.get('request')

@@ -11,6 +11,9 @@ class Product(models.Model):
     product_name = models.CharField(max_length=100)
     description = models.TextField()
     price = models.DecimalField(max_digits=10,decimal_places=2)
+    # Optional discounted price. When set (and lower than `price`), buyers pay
+    # this instead and the frontend shows `price` crossed out.
+    sale_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     quantity = models.PositiveIntegerField()
     category = models.CharField(max_length=255)
     image_url= models.JSONField(blank=True,null=True, default=list)
@@ -20,6 +23,15 @@ class Product(models.Model):
     rating = models.PositiveIntegerField(default=0)
     view_count = models.PositiveIntegerField(default=0, null=True,blank=True)
     likes_count = models.PositiveIntegerField(default=0)
+
+    @property
+    def on_sale(self):
+        return self.sale_price is not None and 0 < self.sale_price < self.price
+
+    @property
+    def current_price(self):
+        """The price a buyer actually pays right now."""
+        return self.sale_price if self.on_sale else self.price
     # rating = models.ForeignKey()
     
     

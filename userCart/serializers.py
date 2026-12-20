@@ -5,7 +5,10 @@ from rest_framework.exceptions import ValidationError
 class CartItemSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.product_name", read_only=True)
     product_image = serializers.JSONField(source="product.image_url", read_only=True)
-    product_price = serializers.IntegerField(source="product.price", read_only=True)
+    # What the buyer pays now (the sale price when one is set).
+    product_price = serializers.IntegerField(source="product.current_price", read_only=True)
+    product_original_price = serializers.IntegerField(source="product.price", read_only=True)
+    product_on_sale = serializers.BooleanField(source="product.on_sale", read_only=True)
     vendor_name = serializers.CharField(source="product.vendor_id.username", read_only=True)
     class Meta:
         model = CartItem
