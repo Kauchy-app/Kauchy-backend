@@ -39,7 +39,7 @@ class ConversationSerializer(serializers.ModelSerializer):
         if last_msg:
             return {
                 'text': last_msg.text,
-                'file': last_msg.file.url if last_msg.file else None,
+                'file': last_msg.file,
                 'sender': last_msg.sender.id,
                 'is_mine': last_msg.sender == self.context.get('request_user'),
                 'is_read': last_msg.is_read
@@ -81,7 +81,7 @@ class MessageSerializer(serializers.ModelSerializer):
             return {
                 "id": obj.reply_to.id,
                 "text": obj.reply_to.text,
-                "file": obj.reply_to.file.url if obj.reply_to.file else None,
+                "file": obj.reply_to.file,
                 "sender_name": obj.reply_to.sender.username,
                 "sender_id": obj.reply_to.sender.id,
             }

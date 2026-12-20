@@ -85,7 +85,7 @@ def store_message(sender, conversation_id, text, file=None, reply_to_id=None):
         reply_details = {
             "id": message.reply_to.id,
             "text": message.reply_to.text,
-            "file": message.reply_to.file.url if message.reply_to.file else None,
+            "file": message.reply_to.file,
             "sender_name": message.reply_to.sender.username,
             "sender_id": message.reply_to.sender.id,
         }
