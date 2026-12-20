@@ -54,7 +54,7 @@ def build_vendor_items(line_items):
         vendor_user = product.vendor_id
         vendor_id = vendor_user.id if hasattr(vendor_user, 'id') else vendor_user
 
-        price = Decimal(str(product.price))
+        price = Decimal(str(product.current_price))
         item_total = price * quantity
         total_amount += item_total
 

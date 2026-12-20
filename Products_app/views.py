@@ -125,6 +125,16 @@ class CreateProductView(APIView):
             except Exception:
                 pass
 
+        # An empty sale price from a form means "no sale".
+        if 'sale_price' in clean_data:
+            if clean_data['sale_price'] in ('', None, 'null'):
+                clean_data['sale_price'] = None
+            else:
+                try:
+                    clean_data['sale_price'] = Decimal(str(clean_data['sale_price']))
+                except Exception:
+                    pass
+
         if 'quantity' in clean_data:
             try:
                 clean_data['quantity'] = int(clean_data['quantity'])
@@ -189,6 +199,9 @@ class ProductDetailView(APIView):
             products = Product.objects.get(pk=pk, vendor_id=auth_user)
         except Product.DoesNotExist:
             return Response({"message":"Product not found"})
+        # An empty sale price means "remove the sale".
+        if hasattr(data, 'get') and data.get('sale_price', None) in ('', 'null'):
+            data["sale_price"] = None
         serializer = ProductSerializer(products, data=data)
         if serializer.is_valid():
             serializer.save()
