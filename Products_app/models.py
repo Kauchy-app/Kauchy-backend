@@ -64,15 +64,20 @@ class ProductLike(models.Model):
         unique_together = ('product', 'user')
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
+        # UUID primary keys are filled in before save, so `pk is None` is never
+        # true here; `_state.adding` is how Django marks a row not yet saved.
+        is_new = self._state.adding
         super().save(*args, **kwargs)
         if is_new:
-            self.product.likes_count += 1
+            self.product.likes_count = self.product.product_likes.count()
             self.product.save(update_fields=['likes_count'])
 
     def delete(self, *args, **kwargs):
-        self.product.likes_count = max(0, self.product.likes_count - 1)
-        self.product.save(update_fields=['likes_count'])
+        product = self.product
+        result = super().delete(*args, **kwargs)
+        product.likes_count = product.product_likes.count()
+        product.save(update_fields=['likes_count'])
+        return result
         super().delete(*args, **kwargs)
     
 

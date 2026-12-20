@@ -74,7 +74,9 @@ class PostLike(models.Model):
         ordering = ['-created_at']
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
+        # UUID primary keys are filled in before save, so `pk is None` is never
+        # true here; `_state.adding` is how Django marks a row not yet saved.
+        is_new = self._state.adding
         super().save(*args, **kwargs)
         if is_new:
             self.post.likes_count = self.post.likes.count()
@@ -103,7 +105,9 @@ class PostComment(models.Model):
         ordering = ['-created_at']
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
+        # UUID primary keys are filled in before save, so `pk is None` is never
+        # true here; `_state.adding` is how Django marks a row not yet saved.
+        is_new = self._state.adding
         super().save(*args, **kwargs)
         if is_new:
             self.post.comments_count = self.post.comments.count()
@@ -131,7 +135,9 @@ class Bookmark(models.Model):
         ordering = ['-created_at']
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
+        # UUID primary keys are filled in before save, so `pk is None` is never
+        # true here; `_state.adding` is how Django marks a row not yet saved.
+        is_new = self._state.adding
         super().save(*args, **kwargs)
         if is_new:
             self.post.bookmarks_count = self.post.bookmarks.count()
@@ -158,7 +164,9 @@ class KauchFollow(models.Model):
         ordering = ['-created_at']
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
+        # UUID primary keys are filled in before save, so `pk is None` is never
+        # true here; `_state.adding` is how Django marks a row not yet saved.
+        is_new = self._state.adding
         super().save(*args, **kwargs)
         if is_new:
             self.kauch.followers_count = self.kauch.followers.count()
