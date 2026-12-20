@@ -37,6 +37,7 @@ class TaggedProductSerializer(serializers.Serializer):
     id = serializers.UUIDField()
     product_name = serializers.CharField()
     price = serializers.DecimalField(max_digits=10, decimal_places=2)
+    sale_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True, allow_null=True)
     current_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     on_sale = serializers.BooleanField(read_only=True)
     image_url = serializers.JSONField()
