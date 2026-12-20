@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from paymentapp.views import build_vendor_items
@@ -81,3 +81,28 @@ class SalePriceTests(TestCase):
         self.assertEqual(item["product_price"], 15000)
         self.assertEqual(item["product_original_price"], 20000)
         self.assertTrue(item["product_on_sale"])
+
+
+# Liking notifies the vendor over Channels; use the in-memory layer instead of Redis.
+@override_settings(CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
+class ProductLikeTests(TestCase):
+    def setUp(self):
+        self.vendor = User.objects.create_user(email="pv@example.com", password="x", username="pv", role="vendor")
+        self.buyer = User.objects.create_user(email="pb@example.com", password="x", username="pb", role="buyer")
+        self.product = Product.objects.create(
+            vendor_id=self.vendor, product_name="Lamp", description="d", price=6000, quantity=2, category="furniture"
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.buyer)
+
+    def test_like_then_unlike(self):
+        res = self.client.post(f"/products/{self.product.id}/like/")
+        self.assertTrue(res.data["has_liked"])
+        self.assertEqual(res.data["likes_count"], 1)
+        res = self.client.post(f"/products/{self.product.id}/like/")
+        self.assertFalse(res.data["has_liked"])
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.likes_count, 0)
+        # Liking again works (the old code never deleted the like row).
+        res = self.client.post(f"/products/{self.product.id}/like/")
+        self.assertTrue(res.data["has_liked"])
